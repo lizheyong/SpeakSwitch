@@ -67,6 +67,9 @@ final class AppStore: ObservableObject {
             self.usage.recordPulse(provider: provider, mode: shortcut == provider.translationShortcut ? .translation : .dictation)
         }
         router.onInterrupted = { [weak self] in self?.usage.interrupt() }
+        router.onRecovered = { [weak self] in
+            self?.message = "Fn 监听已重新连接，请再按一次 Fn。"
+        }
         sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
         ) { [weak self] _ in

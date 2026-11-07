@@ -35,6 +35,7 @@ public struct FnStateMachine {
     }
 
     private var state: State = .idle
+    private var awaitingInterruptedRelease = false
     public private(set) var shortcut: Shortcut
     public private(set) var translation: Shortcut?
 
@@ -44,6 +45,7 @@ public struct FnStateMachine {
     }
 
     public mutating func handle(_ input: Input) -> Transition {
+        if input == .fnUp { awaitingInterruptedRelease = false }
         switch (state, input) {
         case (.idle, .fnDown(let shift, let hasOtherModifiers)):
             if hasOtherModifiers {
@@ -102,6 +104,7 @@ public struct FnStateMachine {
 
     /// Return a suppressed physical Fn to macOS when routing stops.
     public mutating func stop() -> [Effect] {
+        awaitingInterruptedRelease = false
         let effects: [Effect]
         switch state {
         case .pending: effects = [.pressChanged(false), .restoreFnDown]
@@ -115,6 +118,7 @@ public struct FnStateMachine {
     /// A tap interruption cancels the current gesture. A passed-through Fn
     /// combination continues receiving its physical release.
     public mutating func interrupt(fnIsDown: Bool) -> [Effect] {
+        awaitingInterruptedRelease = fnIsDown
         switch state {
         case .pending:
             state = fnIsDown ? .cancelled : .idle
@@ -125,5 +129,14 @@ public struct FnStateMachine {
             state = fnIsDown ? .passthrough : .idle
         }
         return []
+    }
+
+    /// A release can occur while the old tap is detached. Physical release
+    /// completes cancellation without dispatching the interrupted gesture.
+    public mutating func observePhysicalFn(isDown: Bool) {
+        if awaitingInterruptedRelease && !isDown {
+            awaitingInterruptedRelease = false
+            state = .idle
+        }
     }
 }

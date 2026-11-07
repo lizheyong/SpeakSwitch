@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon
 import VoiceSwitchCore
 
 /// One Fn owns the physical Fn gesture; providers receive their configured
@@ -11,6 +12,7 @@ final class FnRouter {
     var onUnavailableTranslation: (() -> Void)?
     var onPulse: ((Shortcut) -> Void)?
     var onInterrupted: (() -> Void)?
+    var onRecovered: (() -> Void)?
     private(set) var isRunning = false
 
     private let eventTag: Int64 = 0x4F4E45464E
@@ -21,12 +23,20 @@ final class FnRouter {
     private var tap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var permissionTimer: Timer?
+    private var healthTimer: Timer?
+    private var health = FnTapHealth()
+    private var recoveryScheduled = false
     private var machine: FnStateMachine?
+    private var physicalMachine: FnStateMachine?
+    private let keyboard = PhysicalKeyboard()
     private var fnDownEvent: CGEvent?
-    private var pressedKeys: Set<CGKeyCode> = []
-    private let captureLocation: CGEventTapLocation = .cgSessionEventTap
+    private var pressedKeys = PressedKeyState()
+    // Capture the physical gesture before downstream provider taps consume it.
+    // Shortcut delivery is configured separately for each provider.
+    private let captureLocation: CGEventTapLocation = .cghidEventTap
     private var delivery: ShortcutDelivery = .hid
     private var diagnostics: ShortcutDiagnostics?
+    private let ingress = FnIngressDiagnostics()
     private let eventSource = CGEventSource(stateID: .privateState)
     private var physicalFlags: CGEventFlags = []
     private var physicalModifiers = PhysicalModifierState()
@@ -59,6 +69,69 @@ final class FnRouter {
         pulses.cancel()
         diagnostics?.finish(reason: "routing started")
         self.delivery = delivery
+        try installTap()
+        machine = FnStateMachine(shortcut: shortcut, translation: translation)
+        physicalMachine = FnStateMachine(shortcut: shortcut, translation: translation)
+        physicalFlags = CGEventSource.flagsState(.hidSystemState)
+        if !continuePhysicalTracking {
+            physicalModifiers = PhysicalModifierState(flags: physicalFlags)
+        }
+        health = FnTapHealth()
+        isRunning = true
+        ingress.start()
+        keyboard.onInput = { [weak self] input in self?.receivePhysical(input) }
+        keyboard.onAvailabilityChanged = { [weak self] available in
+            guard let self else { return }
+            self.pulses.cancel()
+            self.onPressChanged?(false)
+            _ = self.physicalMachine?.interrupt(fnIsDown: self.keyboard.state.fnIsDown)
+            _ = self.machine?.interrupt(fnIsDown: self.keyboard.state.fnIsDown)
+            self.ingress.note("physical keyboard available=\(available)")
+        }
+        keyboard.onDeviceRemoved = { [weak self] in
+            guard let self else { return }
+            self.pulses.cancel()
+            self.onPressChanged?(false)
+            _ = self.physicalMachine?.interrupt(fnIsDown: self.keyboard.state.fnIsDown)
+        }
+        keyboard.start()
+        let healthTimer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.isRunning else { return }
+                // Physical reports own gestures when a keyboard exposes Fn.
+                // Rebuilding Quartz taps cannot improve this independent path.
+                guard !self.keyboard.isAvailable else { return }
+                // Secure input intentionally withholds keyboard events.
+                guard !IsSecureEventInputEnabled() else {
+                    self.health = FnTapHealth()
+                    return
+                }
+                let down = CGEventSource.flagsState(.hidSystemState).contains(.maskSecondaryFn)
+                self.machine?.observePhysicalFn(isDown: down)
+                if self.health.sample(isDown: down, now: ProcessInfo.processInfo.systemUptime) {
+                    self.resumeAfterInterruption(reason: "physical Fn missing from event tap")
+                }
+            }
+        }
+        healthTimer.tolerance = 0.01
+        self.healthTimer = healthTimer
+        RunLoop.main.add(healthTimer, forMode: .common)
+        permissionTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                guard AXIsProcessTrusted() else {
+                    self.stop()
+                    self.onFailure?("辅助功能权限已关闭，声选已停止接管 Fn。重新授权后可再次启用。")
+                    return
+                }
+                if let tap = self.tap, !CFMachPortIsValid(tap) || !CGEvent.tapIsEnabled(tap: tap) {
+                    self.resumeAfterInterruption()
+                }
+            }
+        }
+    }
+
+    private func installTap() throws {
         let mask = CGEventMask(1 << CGEventType.flagsChanged.rawValue)
             | CGEventMask(1 << CGEventType.keyDown.rawValue)
             | CGEventMask(1 << CGEventType.keyUp.rawValue)
@@ -83,21 +156,16 @@ final class FnRouter {
         self.tap = tap
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
         runLoopSource = source
-        machine = FnStateMachine(shortcut: shortcut, translation: translation)
-        physicalFlags = CGEventSource.flagsState(.hidSystemState)
-        if !continuePhysicalTracking {
-            physicalModifiers = PhysicalModifierState(flags: physicalFlags)
-        }
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
-        isRunning = true
-        permissionTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self, !AXIsProcessTrusted() else { return }
-                self.stop()
-                self.onFailure?("辅助功能权限已关闭，声选已停止接管 Fn。重新授权后可再次启用。")
-            }
-        }
+    }
+
+    private func removeTap() {
+        if let tap { CGEvent.tapEnable(tap: tap, enable: false) }
+        if let runLoopSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), runLoopSource, .commonModes) }
+        if let tap { CFMachPortInvalidate(tap) }
+        runLoopSource = nil
+        tap = nil
     }
 
     func update(shortcut: Shortcut, translation: Shortcut? = nil, delivery: ShortcutDelivery = .hid) {
@@ -107,27 +175,31 @@ final class FnRouter {
         guard var machine else { return }
         let effects = machine.update(shortcut: shortcut, translation: translation)
         self.machine = machine
-        perform(effects)
+        let physicalEffects = physicalMachine?.update(shortcut: shortcut, translation: translation) ?? []
+        perform(keyboard.isAvailable ? physicalEffects : effects)
     }
 
     func stop() {
+        ingress.stop()
         pulses.cancel()
         diagnostics?.finish(reason: "routing stopped")
         permissionTimer?.invalidate()
         permissionTimer = nil
+        healthTimer?.invalidate()
+        healthTimer = nil
+        recoveryScheduled = false
+        health = FnTapHealth()
         if var machine {
             let effects = machine.stop()
             self.machine = nil
             physicalFlags = CGEventSource.flagsState(.hidSystemState)
             perform(effects)
         }
-        if let tap { CGEvent.tapEnable(tap: tap, enable: false) }
-        if let runLoopSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), runLoopSource, .commonModes) }
-        if let tap { CFMachPortInvalidate(tap) }
-        runLoopSource = nil
-        tap = nil
+        removeTap()
+        keyboard.stop()
+        physicalMachine = nil
         fnDownEvent = nil
-        pressedKeys.removeAll()
+        pressedKeys = PressedKeyState()
         isRunning = false
         onPressChanged?(false)
     }
@@ -156,27 +228,77 @@ final class FnRouter {
         return true
     }
 
-    private func receive(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
-        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+    private func resumeAfterInterruption(reason: String = "event tap interrupted") {
+        guard isRunning, !recoveryScheduled else { return }
+        recoveryScheduled = true
+        // Invalidate the port after its callback returns, then attach a fresh port.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isRunning, self.recoveryScheduled else { return }
+            self.recoveryScheduled = false
+            self.reconnect(reason: reason)
+        }
+    }
+
+    private func reconnect(reason: String) {
+        ingress.note("reconnecting: \(reason)")
+        if !keyboard.isAvailable {
             pulses.cancel()
             onInterrupted?()
-            physicalFlags = CGEventSource.flagsState(.hidSystemState)
-            if var machine {
-                let effects = machine.interrupt(fnIsDown: physicalFlags.contains(.maskSecondaryFn))
-                self.machine = machine
-                perform(effects)
-            }
-            if AXIsProcessTrusted(), let tap {
-                CGEvent.tapEnable(tap: tap, enable: true)
-            } else {
-                stop()
-                onFailure?("键盘权限已中断，声选已停止接管 Fn。请检查系统权限。")
-            }
+        }
+        physicalFlags = CGEventSource.flagsState(.hidSystemState)
+        pressedKeys.reconcile { CGEventSource.keyState(.hidSystemState, key: $0) }
+        if var machine {
+            let effects = machine.interrupt(fnIsDown: physicalFlags.contains(.maskSecondaryFn))
+            self.machine = machine
+            if !keyboard.isAvailable { perform(effects) }
+        }
+        if !physicalFlags.contains(.maskSecondaryFn) { fnDownEvent = nil }
+        removeTap()
+        ingress.stop()
+        do {
+            guard AXIsProcessTrusted(), CGPreflightListenEventAccess() else { throw RouterError.accessibility }
+            try installTap()
+            ingress.start()
+            ingress.note("fresh event tap attached")
+            if !keyboard.isAvailable { onRecovered?() }
+        } catch {
+            stop()
+            onFailure?("Fn 监听重新连接失败，请检查系统权限后重新启用 Fn。")
+        }
+    }
+
+    private func receivePhysical(_ input: FnStateMachine.Input) {
+        guard isRunning, var machine = physicalMachine else { return }
+        // Password fields intentionally suspend global hotkeys.
+        if IsSecureEventInputEnabled() {
+            perform(machine.interrupt(fnIsDown: keyboard.state.fnIsDown).filter { $0 != .restoreFnDown })
+            physicalMachine = machine
+            return
+        }
+        machine.observePhysicalFn(isDown: keyboard.state.fnIsDown)
+        let transition = machine.handle(input)
+        physicalMachine = machine
+        if case .fnDown = input {
+            ingress.note("physical keyboard fnDown effects=\(transition.effects)")
+        } else if input == .fnUp {
+            ingress.note("physical keyboard fnUp effects=\(transition.effects)")
+        }
+        // Quartz owns suppression/restoration; hardware reports own dispatch.
+        perform(transition.effects.filter { $0 != .restoreFnDown })
+    }
+
+    private func receive(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            resumeAfterInterruption()
             return Unmanaged.passUnretained(event)
         }
-        physicalModifiers.observe(event, ignoring: eventTag)
+        if !keyboard.isAvailable { physicalModifiers.observe(event, ignoring: eventTag) }
         if event.getIntegerValueField(.eventSourceUserData) == eventTag {
             return Unmanaged.passUnretained(event)
+        }
+        ingress.record(event, phase: "HID-router")
+        if type == .flagsChanged, event.getIntegerValueField(.keyboardEventKeycode) == fnKeyCode {
+            health.received(isDown: event.flags.contains(.maskSecondaryFn))
         }
 
         physicalFlags = type.rawValue == systemDefinedType
@@ -188,11 +310,14 @@ final class FnRouter {
             input = .chord
         } else if type == .flagsChanged, keyCode == fnKeyCode {
             if event.flags.contains(.maskSecondaryFn) {
+                // Other event taps or secure input can hide a key-up. Historical
+                // key-downs must agree with current state before blocking Fn.
+                pressedKeys.reconcile { CGEventSource.keyState(.hidSystemState, key: $0) }
                 // A later key can turn this gesture into an ordinary Fn combination.
                 if fnDownEvent == nil { fnDownEvent = event.copy() }
                 input = .fnDown(
                     shift: event.flags.contains(.maskShift),
-                    hasOtherModifiers: !event.flags.intersection(modifierMask.subtracting(.maskShift)).isEmpty || !pressedKeys.isEmpty
+                    hasOtherModifiers: !event.flags.intersection(modifierMask.subtracting(.maskShift)).isEmpty || pressedKeys.hasPressedKeys
                 )
             } else {
                 input = .fnUp
@@ -200,15 +325,18 @@ final class FnRouter {
         } else if type == .flagsChanged, keyCode == 56 || keyCode == 60 {
             input = .shiftChanged(isDown: event.flags.contains(.maskShift))
         } else {
-            if type == .keyDown { pressedKeys.insert(keyCode) }
-            if type == .keyUp { pressedKeys.remove(keyCode) }
+            if type == .keyDown { pressedKeys.observe(keyCode, isDown: true) }
+            if type == .keyUp { pressedKeys.observe(keyCode, isDown: false) }
             input = .chord
         }
 
         guard var machine else { return Unmanaged.passUnretained(event) }
         let transition = machine.handle(input)
+        if fnDownEvent != nil || input == .fnUp {
+            ingress.note("gesture input=\(input) consume=\(transition.consume) effects=\(transition.effects)")
+        }
         self.machine = machine
-        perform(transition.effects, proxy: proxy)
+        perform(keyboard.isAvailable ? transition.effects.filter { $0 == .restoreFnDown } : transition.effects, proxy: proxy)
         if input == .fnUp { fnDownEvent = nil }
         return transition.consume ? nil : Unmanaged.passUnretained(event)
     }
@@ -222,7 +350,7 @@ final class FnRouter {
                 if UserDefaults.standard.bool(forKey: "TraceFnShortcuts") {
                     diagnostics?.finish(reason: "next real Fn")
                     let trace = ShortcutDiagnostics(eventTag: eventTag, delivery: delivery, observeStream: false)
-                    trace.recordNote("trigger=realFn capture=\(captureLocation == .cghidEventTap ? "HID" : "Session")")
+                    trace.recordNote("trigger=realFn capture=\(keyboard.isAvailable ? "IOHID" : "Quartz")")
                     diagnostics = trace
                 }
                 pulses.enqueue(shortcut)
@@ -262,7 +390,9 @@ final class FnRouter {
             ($0, CGEventSource.keyState(.hidSystemState, key: $0))
         })
         diagnostics?.recordHardwareState(phase: down ? "press" : "release", flags: hardwareFlags, modifierKeyStates: keyStates)
-        let physicalKeys = physicalModifiers.keys
+        let physicalKeys = keyboard.isAvailable
+            ? Self.hidModifierKeys.filter { keyboard.state.modifierUsages.contains($0.usage) }.map { ($0.key, $0.flag) }
+            : physicalModifiers.keys
         diagnostics?.recordNote("physical-modifiers phase=\(down ? "press" : "release") keys=\(physicalKeys.map { String($0.0) }.joined(separator: ","))")
         let events = Self.makeShortcutEvents(
             shortcut: shortcut,
@@ -278,6 +408,13 @@ final class FnRouter {
             event.post(tap: delivery == .hid ? .cghidEventTap : .cgSessionEventTap)
         }
     }
+
+    private static let hidModifierKeys: [(usage: UInt32, key: CGKeyCode, flag: CGEventFlags)] = [
+        (224, 59, .maskControl), (228, 62, .maskControl),
+        (226, 58, .maskAlternate), (230, 61, .maskAlternate),
+        (225, 56, .maskShift), (229, 60, .maskShift),
+        (227, 55, .maskCommand), (231, 54, .maskCommand)
+    ]
 
     /// Builds one phase using the physical modifiers at that phase's execution.
     /// Building events alone does not post keyboard input.
@@ -338,6 +475,21 @@ final class FnRouter {
     }
 }
 
+/// Event history identifies candidate held keys; current state resolves missed releases.
+struct PressedKeyState {
+    private var held: Set<CGKeyCode> = []
+    var hasPressedKeys: Bool { !held.isEmpty }
+
+    mutating func observe(_ key: CGKeyCode, isDown: Bool) {
+        if isDown { held.insert(key) }
+        else { held.remove(key) }
+    }
+
+    mutating func reconcile(isDown: (CGKeyCode) -> Bool) {
+        held = held.filter(isDown)
+    }
+}
+
 /// Tracks each physical modifier edge separately: aggregate HID flags can
 /// include the shortcut currently being synthesized by this process.
 @MainActor struct PhysicalModifierState {
@@ -359,6 +511,12 @@ final class FnRouter {
         guard event.type == .flagsChanged,
               event.getIntegerValueField(.eventSourceUserData) != tag else { return }
         let key = CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode))
+        if key == 63 {
+            // Remove missed releases without adopting flags from our active
+            // synthetic chord as new physical modifier presses.
+            held = held.filter { event.flags.rawValue & (FnRouter.modifierSideFlags[$0] ?? 0) != 0 }
+            return
+        }
         guard let mask = FnRouter.modifierSideFlags[key] else { return }
         if event.flags.rawValue & mask != 0 { held.insert(key) }
         else { held.remove(key) }
